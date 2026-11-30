@@ -88,15 +88,3 @@ Tutoring_app/
 ├── schema.sql
 └── vite.config.ts
 ```
-
-## License
-MIT
-
-## Team & Contributions
-
-This project was developed with the assistance of AI-powered coding tools, combined with team collaboration.
-
-- **Chang Yong Qi** – Project setup, AI-assisted coding, integration, documentation.  
-- **Ng Rou Rou** – Feature refinement, debugging, and testing.  
-- **Khor Chek Lin** – UI/UX improvements, deployment, and presentation prep.  
-"# AI-Powered-Learning-Exam-Preparation-App" 
