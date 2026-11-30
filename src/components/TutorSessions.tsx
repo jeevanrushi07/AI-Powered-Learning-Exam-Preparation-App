@@ -1,0 +1,1034 @@
+import { useState, useEffect, useRef } from 'react';
+import { Button } from "./ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "./ui/card";
+import { Badge } from "./ui/badge";
+import { Input } from "./ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "./ui/tabs";
+import { Avatar, AvatarFallback } from "./ui/avatar";
+import { Alert, AlertDescription } from "./ui/alert";
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from "./ui/dialog";
+import { toast } from "sonner";
+import { supabase } from '../utils/supabase/client';
+import {
+  Video,
+  Calendar,
+  Star,
+  Heart,
+  Users,
+  Search,
+  Filter,
+  Zap,
+  AlertTriangle,
+  Play
+} from "lucide-react";
+import { TutorDashboard } from './TutorDashboard';
+import { InstantHelpWidget } from './InstantHelpWidget';
+import { useNavigate } from 'react-router-dom';
+
+async function uploadVerificationDocument(file: File, tutorId: string, supabase: any) {
+  const filePath = `${tutorId}/${Date.now()}_${file.name}`;
+  const { error: uploadError } = await supabase.storage.from('tutor-docs').upload(filePath, file, { upsert: true });
+  if (uploadError) {
+    throw new Error('Upload failed: ' + uploadError.message);
+  }
+  const { data: urlData } = supabase.storage.from('tutor-docs').getPublicUrl(filePath);
+  const publicUrl = urlData?.publicUrl;
+  if (!publicUrl) throw new Error('Could not get public URL');
+  const { error: updateError } = await supabase
+    .from('tutor_information')
+    .update({ verified_document: publicUrl })
+    .eq('id', tutorId);
+  if (updateError) {
+    throw new Error('DB update failed: ' + updateError.message);
+  }
+  return publicUrl;
+}
+
+async function fetchSessions(studentId: string) {
+  const { data, error } = await supabase
+    .from('tutor_sessions')
+    .select('*')
+    .eq('student_id', studentId)
+    .neq('status', 'pending')            
+    .order('date', { ascending: false })
+    .order('time', { ascending: false });
+
+  if (error) {
+    toast.error('Failed to fetch sessions: ' + error.message);
+    return [];
+  }
+  return data;
+}
+
+let demoTutorId: string | undefined;
+
+interface Tutor {
+  id: string;
+  name: string;
+  first_name?: string;
+  last_name?: string;
+  avatar?: string;
+  rating: number;
+  totalSessions: number;
+  subjects: string[];
+  availability: {
+    day: string;
+    times: string[];
+  }[];
+  isFavorite: boolean;
+  isOnline: boolean;
+  qualifications: string;
+  verified_document?: string;
+  credits_earned: number;
+}
+
+interface Session {
+  id: string;
+  tutorId: string;
+  tutorName: string;
+  subject: string;
+  difficulty: string;
+  date: string;
+  time: string;
+  duration: number;
+  credits_required: number;
+  status: 'scheduled' | 'completed' | 'cancelled' | 'ongoing';
+  type: 'instant' | 'booked';
+}
+
+interface User {
+  id: string;
+  first_name: string;
+  last_name: string;
+  email: string;
+  credits: number;
+  role: string;
+}
+
+interface TutorSessionsProps {
+  user: User;
+  accessToken: string;
+}
+
+export function TutorSessions({ user, accessToken }: TutorSessionsProps) {
+  const BOOKING_COST = 10;
+  const navigate = useNavigate();
+  if (user.role === 'tutor') {
+    return (
+      <TutorDashboard
+        user={{
+          id: user.id,
+          firstName: user.first_name,
+          lastName: user.last_name,
+          credits: user.credits,
+          role: user.role,
+        }}
+        accessToken={accessToken}
+      />
+    );
+  }
+
+  const [showThankYou, setShowThankYou] = useState(false);
+  const [lastSession, setLastSession] = useState<Session | null>(null);
+  const [selectedTab, setSelectedTab] = useState('browse');
+  const [selectedSubject, setSelectedSubject] = useState('all');
+  const [selectedDifficulty, setSelectedDifficulty] = useState('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [tutors, setTutors] = useState<Tutor[]>([]);
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [studentTimetable, setStudentTimetable] = useState<any[]>([]);
+  const [conflictCheck, setConflictCheck] = useState<{ [key: string]: boolean }>({});
+  const [selectedTutorSubjects, setSelectedTutorSubjects] = useState<{ [tutorId: string]: string }>({});
+  const [showBookingConfirm, setShowBookingConfirm] = useState(false);
+  const [lastBooked, setLastBooked] = useState<{ tutorId: string; day: string; time: string } | null>(null);
+  const openDialogButtonRef = useRef<HTMLButtonElement>(null);
+  const [showInstantHelpWidget, setShowInstantHelpWidget] = useState(false);
+  demoTutorId = tutors[0]?.id;
+
+  const subjects = [
+    'Mathematics', 'Physics', 'Chemistry', 'Biology', 'English',
+    'History', 'Geography', 'Computer Science', 'Economics'
+  ];
+
+  const difficulties = ['Beginner', 'Intermediate', 'Advanced', 'Expert'];
+
+  useEffect(() => {
+    const fetchTutors = async () => {
+      const { data, error } = await supabase.from('tutor_information').select('*');
+      if (error) {
+        toast.error('Failed to fetch tutors: ' + error.message);
+        return;
+      }
+      console.log('Fetched tutors:', data);
+
+      const mappedTutors = data
+        .filter(t => Array.isArray(t.availability) && t.availability.length > 0)
+        .map(t => ({
+          id: t.id,
+          first_name: t.first_name || '',
+          last_name: t.last_name || '',
+          name: `${t.first_name} ${t.last_name}`,
+          rating: t.rating || 4.0,
+          totalSessions: t.total_sessions || 0,
+          credits_earned: t.credits_earned || 0,
+          subjects: t.subjects || ['General'],
+          availability: t.availability,
+          isFavorite: t.is_favorite || false,
+          isOnline: t.is_online || false,
+          qualifications: t.qualification || '',
+          verified_document: t.verified_document || ''
+        }));
+
+      setTutors(mappedTutors);
+    };
+
+    fetchTutors();
+  }, []);
+
+  useEffect(() => {
+    const fetchStudentSessions = async () => {
+      const { data, error } = await supabase
+        .from('tutor_sessions')
+        .select(`
+          *,
+          tutor_information:tutor_id (
+            tutor_first_name:first_name,
+            tutor_last_name:last_name
+          )
+        `)
+        .eq('student_id', user.id)
+        .neq('status', 'pending')
+        .order('date', { ascending: false })
+        .order('time', { ascending: false });
+
+      if (!error && data) {
+        const mappedSessions = data.map((s: any) => ({
+          id: s.id?.toString() ?? Date.now().toString(),
+          tutorId: s.tutor_id,
+          tutorName: s.tutor_information
+            ? `${s.tutor_information.tutor_first_name ?? ''} ${s.tutor_information.tutor_last_name ?? ''}`.trim()
+            : `${s.tutor_first_name ?? ''} ${s.tutor_last_name ?? ''}`.trim(),
+          subject: s.subject,
+          difficulty: s.difficulty,
+          date: s.date,
+          time: s.time,
+          duration: s.duration,
+          credits_required: BOOKING_COST,
+          status: s.status,
+          type: s.type
+        }));
+        setSessions(mappedSessions);
+      } else {
+        setSessions([]);
+      }
+    };
+
+    fetchStudentSessions();
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("thankyou") === "1") {
+      setShowThankYou(true);
+      fetchStudentSessions().then(() => {
+        if (sessions.length > 0) {
+          const sorted = sessions.slice().sort((a, b) => Number(b.id) - Number(a.id));
+          setLastSession(sorted[0] || null);
+        }
+      });
+    }
+  }, [user.id]);
+
+  const checkTimeConflict = (date: string, time: string) => {
+    return studentTimetable.some(item =>
+      item.date === date && item.time === time
+    );
+  };
+
+  const FAVORITES_KEY = user?.id ? `favoriteTutors_${user.id}` : 'favoriteTutors';
+
+  const saveFavorites = (ids: string[]) => {
+    if (user?.id) localStorage.setItem(FAVORITES_KEY, JSON.stringify(ids));
+  };
+
+  const loadFavorites = (): string[] => {
+    if (user?.id) {
+      try {
+        return JSON.parse(localStorage.getItem(FAVORITES_KEY) || '[]');
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  };
+
+  useEffect(() => {
+    // Load favorites from localStorage per user
+    const favs = loadFavorites();
+    setTutors(prev =>
+      prev.map(t => ({
+        ...t,
+        isFavorite: favs.includes(t.id)
+      }))
+    );
+  }, [user?.id, tutors.length]);
+
+  const toggleFavorite = (tutorId: string) => {
+    const favs = loadFavorites();
+    const newFavs = favs.includes(tutorId)
+      ? favs.filter(id => id !== tutorId)
+      : [...favs, tutorId];
+    saveFavorites(newFavs);
+    setTutors(prev =>
+      prev.map(tutor =>
+        tutor.id === tutorId
+          ? { ...tutor, isFavorite: newFavs.includes(tutorId) }
+          : tutor
+      )
+    );
+    toast.success('Favorites updated!');
+  };
+
+  // Helper to get booked slots for tutors
+  const [bookedSlots, setBookedSlots] = useState<{ [tutorId: string]: { [date: string]: string[] } }>({});
+
+  useEffect(() => {
+    async function fetchBookedSlots() {
+      const { data, error } = await supabase
+        .from('tutor_sessions')
+        .select('tutor_id, date, time');
+      if (error || !data) return;
+
+      const slotMap: { [tutorId: string]: { [date: string]: string[] } } = {};
+
+      data.forEach((row: any) => {
+        const dateKey = row.date.split('T')[0];
+        const timeKey = row.time.slice(0, 5);
+
+        if (!slotMap[row.tutor_id]) slotMap[row.tutor_id] = {};
+        if (!slotMap[row.tutor_id][dateKey]) slotMap[row.tutor_id][dateKey] = [];
+        slotMap[row.tutor_id][dateKey].push(timeKey);
+      });
+
+      setBookedSlots(slotMap);
+    }
+    if (tutors.length > 0) fetchBookedSlots();
+  }, [tutors]);
+
+  const bookSession = async (tutorId: string, slotDate: string, time: string) => {
+    const tutor = tutors.find(t => t.id === tutorId);
+    if (!tutor) return;
+
+    const hasConflict = checkTimeConflict(slotDate, time);
+    const isBooked = bookedSlots[tutorId]?.[slotDate]?.includes(time) ?? false;
+
+    if (isBooked || hasConflict) {
+      toast.error("This slot is not available.");
+      return;
+    }
+
+    try {
+      // Fetch latest student credits
+      const { data: studentData, error: fetchError } = await supabase
+        .from('student_information')
+        .select('credits')
+        .eq('id', user.id)
+        .single();
+
+      if (fetchError || !studentData) throw fetchError || new Error("Student not found");
+      if (studentData.credits < BOOKING_COST) {
+        toast.error("Insufficient credits.");
+        return;
+      }
+
+      // Insert session
+      const { error: insertError } = await supabase
+        .from('tutor_sessions')
+        .insert([{
+          tutor_id: tutor.id,
+          tutor_first_name: tutor.first_name,
+          tutor_last_name: tutor.last_name,
+          student_id: user.id,
+          subject: selectedTutorSubjects[tutorId] || tutor.subjects[0],
+          difficulty: selectedDifficulty !== 'all' ? selectedDifficulty : 'Intermediate',
+          date: slotDate,
+          time,
+          duration: 60,
+          status: 'scheduled',
+          type: 'booked',
+          credits_required: BOOKING_COST
+        }]);
+      if (insertError) throw insertError;
+
+      // Deduct student credits
+      const { error: updateError } = await supabase
+        .from('student_information')
+        .update({ credits: studentData.credits - BOOKING_COST })
+        .eq('id', user.id);
+      if (updateError) throw updateError;
+
+      const { data: refreshedStudent } = await supabase
+        .from('student_information')
+        .select('credits')
+        .eq('id', user.id)
+        .single();
+
+      if (refreshedStudent) {
+        user.credits = refreshedStudent.credits;
+      }
+
+      toast.success(`Session booked successfully! ${BOOKING_COST} credits deducted.`);
+
+      // Refresh UI states
+      setTutors(prev =>
+        prev.map(t =>
+          t.id === tutor.id
+            ? {
+                ...t,
+                credits_earned: (t.credits_earned || 0) + BOOKING_COST,
+                totalSessions: (t.totalSessions || 0) + 1
+              }
+            : t
+        )
+      );
+
+      setBookedSlots(prev => ({
+        ...prev,
+        [tutorId]: {
+          ...prev[tutorId],
+          [slotDate]: [...(prev[tutorId]?.[slotDate] || []), time]
+        }
+      }));
+
+    } catch (err: any) {
+      toast.error("Booking failed: " + (err.message || err));
+    }
+  };
+
+  const getSessionTimes = (session: any) => {
+    let startTime: Date;
+
+    if (session.time === 'now') {
+      // Instant session → start time is when tutor accepted
+      startTime = session.accepted_at ? new Date(session.accepted_at) : new Date();
+    } else {
+      // Scheduled session → use booked date + time
+      startTime = new Date(`${session.date}T${session.time}`);
+    }
+
+    // Duration is in minutes
+    const endTime = new Date(startTime.getTime() + (session.duration || 60) * 60000);
+    return { startTime, endTime };
+  };
+
+  const handleStartSession = async (subject: string, difficulty: string) => {
+    try {
+      const now = new Date();
+      const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString(); // 15 minutes from now
+
+      // Insert into the instant_requests table (no upsert to student_information here)
+      const { error } = await supabase.from('instant_requests').insert([
+        {
+          student_id: user.id,
+          student_first_name: user.first_name,
+          student_last_name: user.last_name,
+          subject,
+          difficulty,
+          credits_offered: 10,
+          urgent: true,
+          status: 'pending',
+          expires_at: expiresAt,
+          time_requested: now.toISOString(),
+          tutor_id: null
+        }
+      ]);
+
+      if (error) {
+        toast.error('Failed to create instant request: ' + error.message);
+        return;
+      }
+
+      toast.success('Instant request created successfully!');
+      setShowInstantHelpWidget(false);
+    } catch (err: any) {
+      toast.error('Error creating instant request: ' + (err?.message || err));
+    }
+  };
+
+  const filteredTutors = tutors
+  .filter(tutor => {
+    const matchesSubject = selectedSubject === 'all' || tutor.subjects.includes(selectedSubject);
+    const matchesDifficulty = selectedDifficulty === 'all' || (tutor.qualifications && tutor.qualifications.toLowerCase().includes(selectedDifficulty.toLowerCase()));
+    const matchesSearch = searchQuery.trim() === '' || tutor.name.toLowerCase().includes(searchQuery.toLowerCase()) || tutor.subjects.some(subject => subject.toLowerCase().includes(searchQuery.toLowerCase()));
+    return matchesSubject && matchesDifficulty && matchesSearch;
+  })
+  .sort((a, b) => {
+    // favorites first
+    if (a.isFavorite && !b.isFavorite) return -1;
+    if (!a.isFavorite && b.isFavorite) return 1;
+    return 0; // maintain relative order otherwise
+  });
+
+  // Compute favorite tutors from tutors state
+  const favoriteTutors = tutors.filter(tutor => tutor.isFavorite);
+
+  async function quickBookFavorite(tutor: Tutor) {
+    if (!tutor.isOnline) {
+      toast.error("Tutor is currently offline.");
+      return;
+    }
+    // Use the first available slot from the first available day
+    const firstAvailableDay = tutor.availability.find(day => day.times.length > 0);
+    if (!firstAvailableDay) {
+      toast.error("No available slots for this tutor.");
+      return;
+    }
+    const slotDate = getNextDateForWeekdayLocal(firstAvailableDay.day);
+    const slotTime = firstAvailableDay.times[0];
+
+    // Check if slot is already booked
+    const isBooked =
+      bookedSlots[tutor.id]?.[slotDate]?.includes(slotTime) ?? false;
+    if (isBooked) {
+      toast.error("The next available slot is already booked. Please check tutor's schedule.");
+      return;
+    }
+
+    // Check for time conflict
+    if (checkTimeConflict(slotDate, slotTime)) {
+      toast.error("Time conflict with your schedule.");
+      return;
+    }
+
+    await bookSession(tutor.id, slotDate, slotTime);
+  }
+
+  // Add state for instant requests (for tutors)
+  const [instantRequests, setInstantRequests] = useState<any[]>([]);
+  // Add state for tutor sessions
+  const [tutorSessions, setTutorSessions] = useState<any[]>([]);
+
+  // Fetch instant requests for tutors
+  useEffect(() => {
+    if (user.role !== 'tutor') return;
+    const fetchInstantRequests = async () => {
+      const { data, error } = await supabase
+        .from('instant_requests')
+        .select('*')
+        .eq('status', 'pending')
+        .is('tutor_id', null);
+      if (!error && data) setInstantRequests(data);
+    };
+    fetchInstantRequests();
+  }, [user.role]);
+
+  // Fetch tutor sessions for "My Sessions" tab (for tutors)
+  useEffect(() => {
+    if (user.role !== 'tutor') return;
+    const fetchTutorSessions = async () => {
+      const { data, error } = await supabase
+        .from('tutor_sessions')
+        .select('*')
+        .eq('tutor_id', user.id)
+        .order('date', { ascending: false })
+        .order('time', { ascending: false });
+      if (!error && data) setTutorSessions(data);
+    };
+    fetchTutorSessions();
+  }, [user.role, user.id]);
+
+  return (
+    <div className="space-y-6">
+      {/* Instant Help Widget */}
+      <InstantHelpWidget
+        isOpen={showInstantHelpWidget}
+        onOpenChange={setShowInstantHelpWidget}
+        user={{
+          id: user.id,
+          firstName: user.first_name,
+          lastName: user.last_name,
+          credits: user.credits,
+          role: user.role,
+        }}
+        currentUserCredits={user.credits}
+        onStartSession={handleStartSession}
+      />
+
+      {/* Filters */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center space-x-2">
+            <Filter className="h-5 w-5" />
+            <span>Filters & Search</span>
+          </CardTitle>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            <div className="relative">
+              <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 h-4 w-4 text-gray-400" />
+              <Input
+                placeholder="Search tutors..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                className="pl-10"
+              />
+            </div>
+
+            <Select value={selectedSubject} onValueChange={setSelectedSubject}>
+              <SelectTrigger>
+                <SelectValue placeholder="All Subjects" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Subjects</SelectItem>
+                {subjects.map(subject => (
+                  <SelectItem key={subject} value={subject}>{subject}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Select value={selectedDifficulty} onValueChange={setSelectedDifficulty}>
+              <SelectTrigger>
+                <SelectValue placeholder="All Difficulties" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="all">All Difficulties</SelectItem>
+                {difficulties.map(difficulty => (
+                  <SelectItem key={difficulty} value={difficulty}>{difficulty}</SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+
+            <Button onClick={() => setShowInstantHelpWidget(true)} className="w-full">
+              <Zap className="h-4 w-4 mr-2" />
+              {user.role === 'student' ? 'Get Instant Help' : 'Instant Session'}
+            </Button>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Main Content */}
+      <Tabs value={selectedTab} onValueChange={setSelectedTab}>
+        <TabsList className="grid w-full grid-cols-3">
+          <TabsTrigger value="browse">Browse Tutors</TabsTrigger>
+          <TabsTrigger value="favorites">Favorites</TabsTrigger>
+          <TabsTrigger value="sessions">My Sessions</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="browse" className="space-y-4">
+          {/* Booking Advice */}
+          <Alert>
+            <AlertTriangle className="h-4 w-4" />
+            <AlertDescription>
+              <strong>Booking Tip:</strong> We recommend booking sessions at least 1 day in advance to ensure tutor availability and better preparation time.
+            </AlertDescription>
+          </Alert>
+
+          {filteredTutors.length === 0 ? (
+            <Card>
+              <CardContent className="text-center py-8">
+                <Users className="h-12 w-12 mx-auto mb-4 opacity-50" />
+                <p className="text-muted-foreground">No tutors found matching your criteria</p>
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {filteredTutors.map((tutor) => (
+                <Card key={tutor.id} className="hover:shadow-md transition-shadow">
+                  <CardHeader>
+                    <div className="flex items-start justify-between">
+                      <div className="flex items-center space-x-3">
+                        <Avatar className="h-12 w-12">
+                          <AvatarFallback>{tutor.name.split(' ').map(n => n[0]).join('')}</AvatarFallback>
+                        </Avatar>
+                        <div>
+                          <div className="flex items-center space-x-2">
+                            <h3 className="font-medium">{tutor.name}</h3>
+                            {tutor.isOnline && (
+                              <Badge variant="secondary" className="bg-green-100 text-green-700">
+                                Online
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex items-center space-x-2 text-sm text-muted-foreground">
+                            <div className="flex items-center">
+                              <Star className="h-3 w-3 text-yellow-500 mr-1" />
+                              <span>{tutor.rating}</span>
+                            </div>
+                            <span>•</span>
+                            <span>{tutor.totalSessions} sessions</span>
+                            <span>•</span>
+                            <span>10 credits/session</span>
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => toggleFavorite(tutor.id)}
+                        className={tutor.isFavorite ? 'text-red-600' : 'text-gray-400'}
+                      >
+                        <Heart className={`h-4 w-4 ${tutor.isFavorite ? 'fill-current' : ''}`} />
+                      </Button>
+                    </div>
+                  </CardHeader>
+                  <CardContent>
+                    <div className="space-y-4">
+
+                      <div>
+                        <h4 className="text-sm font-medium mb-2">Subjects</h4>
+                        <Select
+                          value={selectedTutorSubjects[tutor.id] || tutor.subjects[0]}
+                          onValueChange={val =>
+                            setSelectedTutorSubjects(prev => ({ ...prev, [tutor.id]: val }))
+                          }
+                        >
+                          <SelectTrigger>
+                            <SelectValue placeholder="Select subject" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {tutor.subjects.map(subject => (
+                              <SelectItem key={subject} value={subject}>{subject}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div>
+                        <h4 className="text-sm font-medium mb-2">Qualifications</h4>
+                        <p className="text-xs text-muted-foreground">{tutor.qualifications}</p>
+                      </div>
+                      <div>
+                        <h4 className="text-sm font-medium mb-2">Available Times</h4>
+                        <div className="space-y-2">
+                          {tutor.availability.map((day) => (
+                            <div key={day.day} className="text-xs">
+                              <span className="font-medium">{day.day}:</span>
+                              <div className="flex flex-wrap gap-1 mt-1">
+                                {day.times.map(time => {
+                                  const slotDate = getNextDateForWeekdayLocal(day.day);
+                                  const hasConflict = checkTimeConflict(slotDate, time);
+                                  const isBooked = bookedSlots[tutor.id]?.[slotDate]?.includes(time) ?? false;
+
+                                  return (
+                                    <Button
+                                      key={time}
+                                      size="sm"
+                                      variant={isBooked ? "destructive" : hasConflict ? "destructive" : "outline"}
+                                      className={`text-xs h-6 px-2 ${isBooked ? 'opacity-50 cursor-not-allowed' : ''}`}
+                                      onClick={() => !isBooked && bookSession(tutor.id, slotDate, time)}
+                                      disabled={isBooked || hasConflict}
+                                      title={
+                                        isBooked
+                                          ? 'This slot is already booked'
+                                          : hasConflict
+                                            ? 'Time conflict with your schedule'
+                                            : `Book ${time} session`
+                                      }
+                                    >
+                                      {time}
+                                      {isBooked && <AlertTriangle className="h-3 w-3 ml-1" />}
+                                      {hasConflict && !isBooked && <AlertTriangle className="h-3 w-3 ml-1" />}
+                                    </Button>
+                                  );
+                                })}
+                                {/* Booking Confirmation Dialog */}
+                                <Dialog open={showBookingConfirm} onOpenChange={setShowBookingConfirm}>
+                                  <DialogContent>
+                                    <DialogHeader>
+                                      <DialogTitle>Booking Confirmed!</DialogTitle>
+                                      <DialogDescription>
+                                        {lastBooked && (
+                                          <span>
+                                            Your session has been booked for <b>{lastBooked.day}</b> at <b>{lastBooked.time}</b>.<br />
+                                            You can view your upcoming sessions in the "Sessions" tab.
+                                          </span>
+                                        )}
+                                      </DialogDescription>
+                                    </DialogHeader>
+                                    <DialogFooter>
+                                      <Button
+                                        onClick={() => {
+                                          setShowBookingConfirm(false);
+                                          // Restore focus to the button that triggered the dialog
+                                          openDialogButtonRef.current?.focus();
+                                        }}
+                                        className="w-full mt-2"
+                                      >
+                                        Close
+                                      </Button>
+                                    </DialogFooter>
+                                  </DialogContent>
+                                </Dialog>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          )}
+        </TabsContent>
+
+        <TabsContent value="favorites" className="space-y-4">
+          {favoriteTutors.length === 0 ? (
+            <Card>
+              <CardContent className="text-center py-8">
+                <Heart className="h-12 w-12 mx-auto mb-4 opacity-50" />
+                <p className="text-muted-foreground">No favorite tutors yet</p>
+                <p className="text-sm text-muted-foreground">Heart tutors you like to add them to favorites</p>
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+              {favoriteTutors.map((tutor) => (
+                <Card key={tutor.id} className="hover:shadow-md transition-shadow border-red-200">
+                  <CardHeader>
+                    <div className="flex items-start justify-between">
+                      <div className="flex items-center space-x-3">
+                        <Avatar className="h-12 w-12">
+                          <AvatarFallback>{tutor.name.split(' ').map(n => n[0]).join('')}</AvatarFallback>
+                        </Avatar>
+                        <div>
+                          <div className="flex items-center space-x-2">
+                            <h3 className="font-medium">{tutor.name}</h3>
+                            <Badge variant="secondary" className="bg-red-100 text-red-700">
+                              Favorite
+                            </Badge>
+                            {tutor.isOnline && (
+                              <Badge variant="secondary" className="bg-green-100 text-green-700">
+                                Online
+                              </Badge>
+                            )}
+                          </div>
+                          <div className="flex items-center space-x-2 text-sm text-muted-foreground">
+                            <div className="flex items-center">
+                              <Star className="h-3 w-3 text-yellow-500 mr-1" />
+                              <span>{tutor.rating}</span>
+                            </div>
+                            <span>•</span>
+                            <span>{tutor.totalSessions} sessions</span>
+                          </div>
+                        </div>
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => toggleFavorite(tutor.id)}
+                        className="text-red-600"
+                      >
+                        <Heart className="h-4 w-4 fill-current" />
+                      </Button>
+                    </div>
+                  </CardHeader>
+                  <CardContent>
+                    <Button
+                      className="w-full"
+                      onClick={() => quickBookFavorite(tutor)}
+                      disabled={!tutor.isOnline}
+                    >
+                      <Calendar className="h-4 w-4 mr-2" />
+                      {tutor.isOnline ? "Quick Start" : "Tutor Offline"}
+                    </Button>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          )}
+        </TabsContent>
+
+        <TabsContent value="sessions" className="space-y-4">
+          {sessions.length === 0 ? (
+            <Card>
+              <CardContent className="text-center py-8">
+                <Calendar className="h-12 w-12 mx-auto mb-4 opacity-50" />
+                <p className="text-muted-foreground">No sessions scheduled</p>
+                <p className="text-sm text-muted-foreground">Book a session or start an instant session to get started</p>
+              </CardContent>
+            </Card>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+              {(() => {
+                // Sort: ongoing meetings first, then not started (future, closest first), then finished (past)
+                const now = new Date();
+                const sorted = [...sessions].sort((a, b) => {
+                  const aStart = new Date(`${a.date}T${a.time}`);
+                  const aEnd = new Date(aStart);
+                  aEnd.setMinutes(aEnd.getMinutes() + (a.duration || 60));
+                  const bStart = new Date(`${b.date}T${b.time}`);
+                  const bEnd = new Date(bStart);
+                  bEnd.setMinutes(bEnd.getMinutes() + (b.duration || 60));
+
+                  // Ongoing
+                  const aIsOngoing = a.status === 'ongoing' && now >= aStart && now <= aEnd;
+                  const bIsOngoing = b.status === 'ongoing' && now >= bStart && now <= bEnd;
+                  if (aIsOngoing && !bIsOngoing) return -1;
+                  if (!aIsOngoing && bIsOngoing) return 1;
+
+                  // Not started (future)
+                  const aNotStarted = now < aStart;
+                  const bNotStarted = now < bStart;
+                  if (aNotStarted && bNotStarted) {
+                    // Closest to now comes first
+                    return aStart.getTime() - bStart.getTime();
+                  }
+                  if (aNotStarted && !bNotStarted) return -1; // not started before finished
+                  if (!aNotStarted && bNotStarted) return 1;
+
+                  // Finished: scheduled/ongoing and now > end
+                  const aIsFinished = (a.status === 'ongoing' || a.status === 'scheduled') && now > aEnd;
+                  const bIsFinished = (b.status === 'ongoing' || b.status === 'scheduled') && now > bEnd;
+                  if (aIsFinished && !bIsFinished) return 1;
+                  if (!aIsFinished && bIsFinished) return -1;
+
+                  // fallback: most recent first
+                  return bStart.getTime() - aStart.getTime();
+                });
+
+                return sorted.map((session) => {
+                  // Determine if session is finished or not started based on date/time
+                  const sessionStart = new Date(`${session.date}T${session.time}`);
+                  const sessionEnd = new Date(sessionStart);
+                  sessionEnd.setMinutes(sessionEnd.getMinutes() + (session.duration || 60));
+                  const now = new Date();
+                  const isFinished = (session.status === 'ongoing' || session.status === 'scheduled') && now > sessionEnd;
+                  const notStarted = now < sessionStart;
+                  function enterMeeting(id: string) {
+                    // Find the session by id
+                    const session = sessions.find(s => s.id === id);
+                    if (!session) {
+                      toast.error('Session not found.');
+                      return;
+                    }
+                    // For demo: redirect to a meeting URL (could be a video call page)
+                    // In a real app, this would be a unique meeting link per session
+                    window.open(`/meeting/${id}`, '_blank', 'noopener');
+                  }
+
+                  return (
+                    <Card key={session.id} className="hover:shadow-md transition-shadow border-blue-200">
+                      <CardHeader>
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <h3 className="font-semibold text-lg">{session.tutorName}</h3>
+                            <div className="text-sm text-muted-foreground">{session.subject} • {session.difficulty}</div>
+                          </div>
+                          <div className="flex flex-col items-end">
+                            <Badge
+                              variant={session.status === 'ongoing' && !isFinished && !notStarted ? 'default' : 'outline'}
+                              className={
+                                session.status === 'ongoing' && !isFinished && !notStarted ? 'bg-green-100 text-green-700' :
+                                  session.status === 'scheduled' && !isFinished && !notStarted ? 'bg-blue-100 text-blue-700' :
+                                    isFinished ? 'bg-gray-200 text-gray-700' :
+                                      notStarted ? 'bg-yellow-100 text-yellow-700' :
+                                        session.status === 'completed' ? 'bg-gray-100 text-gray-700' :
+                                          'bg-red-100 text-red-700'
+                              }
+                            >
+                              {isFinished ? 'Finished' : notStarted ? 'Not Started' : session.status.charAt(0).toUpperCase() + session.status.slice(1)}
+                            </Badge>
+                            <div className="text-xs text-gray-400 mt-1">{session.date} {session.time}</div>
+                          </div>
+                        </div>
+                      </CardHeader>
+                      <CardContent>
+                        <div className="flex items-center justify-between">
+                          <div>
+                            <div className="flex items-center space-x-2 text-sm text-muted-foreground">
+                              <span>{session.credits_required} credits</span>
+                            </div>
+                          </div>
+                          <div className="flex space-x-2">
+                            {/* Join button: available for ongoing OR scheduled sessions once start time is reached */}
+                            {(() => {
+                              const { startTime, endTime } = getSessionTimes(session);
+                              const now = new Date();
+                              const canJoin = now >= startTime && now <= endTime;
+
+                              if ((session.status === 'ongoing' || session.status === 'scheduled') && canJoin) {
+                                return (
+                                  <Button
+                                    onClick={() => {
+                                        navigate(`/meeting?sessionId=${session.id}`);
+                                    }}
+                                    className={`${
+                                      session.status === 'ongoing' ? 'bg-blue-600 hover:bg-blue-700' : 'bg-green-600 hover:bg-green-700'
+                                    }`}
+                                  >
+                                    {session.status === 'ongoing' ? (
+                                      <>
+                                        <Video className="h-4 w-4 mr-2" />
+                                        Join Meeting
+                                      </>
+                                    ) : (
+                                      <>
+                                        <Play className="h-4 w-4 mr-2" />
+                                        Enter Meeting
+                                      </>
+                                    )}
+                                  </Button>
+                                );
+                              }
+                              return null;
+                            })()}
+                          </div>
+                        </div>
+                      </CardContent>
+                    </Card>
+                  );
+                });
+              })()}
+            </div>
+          )}
+        </TabsContent>
+      </Tabs>
+
+      {/* Tutor's Sessions Tab */}
+      {user.role === 'tutor' && (
+        <Card>
+          <CardHeader>
+            <CardTitle>My Sessions</CardTitle>
+          </CardHeader>
+          <CardContent>
+            {tutorSessions.length === 0 ? (
+              <div className="text-muted-foreground">No sessions yet.</div>
+            ) : (
+              <div className="space-y-4">
+                {tutorSessions.map(session => (
+                  <Card key={session.id}>
+                    <CardContent>
+                      <div>
+                        <b>{session.subject}</b> with student {session.student_id}
+                      </div>
+                      <div>
+                        {session.date} {session.time} • {session.status}
+                      </div>
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+    </div>
+  );
+}
+
+function getNextDateForWeekdayLocal(weekday: string) {
+  const daysOfWeek = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  const today = new Date();
+  const todayIndex = today.getDay();
+  const targetIndex = daysOfWeek.indexOf(weekday);
+
+  let delta = targetIndex - todayIndex;
+  if (delta <= 0) delta += 7; // <= to skip today
+  const nextDate = new Date(today);
+  nextDate.setDate(today.getDate() + delta);
+
+  // Format as YYYY-MM-DD in LOCAL timezone
+  const year = nextDate.getFullYear();
+  const month = String(nextDate.getMonth() + 1).padStart(2, "0");
+  const day = String(nextDate.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
